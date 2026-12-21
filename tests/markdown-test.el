@@ -8174,6 +8174,14 @@ Detail: https://github.com/jrblevin/markdown-mode/issues/747"
             (should (search-forward (file-name-nondirectory file) nil t))))
       (delete-file file))))
 
+(ert-deftest test-markdown-parsing/rx-regexps ()
+  "Test `markdown-rx' and regexps constructed with `rx'."
+  (should (stringp (markdown-rx line-start list-marker)))
+  (should (string-match-p markdown-regex-hr "---"))
+  (should (string-match-p markdown-regex-list "  - [x] item"))
+  (should (string-match-p markdown-regex-math-display "\\[x+y\\]"))
+  (should (string-match-p "href=\"/" (markdown-stylesheet-link-string "./style.css"))))
+
 (provide 'markdown-test)
 
 ;;; markdown-test.el ends here
