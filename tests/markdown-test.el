@@ -8664,6 +8664,31 @@ independent `url-parse' requirement."
     (should (markdown-match-inline-generic "\\(\\*[^*]+\\*\\)" (point-max)))
     (should (equal (match-string-no-properties 1) "*outside*"))))
 
+(ert-deftest test-markdown-eldoc/short-circuit-when-hiding-disabled ()
+  "Test `markdown-eldoc-function' avoids regex scans when hiding is disabled."
+  (markdown-test-string "[link](https://example.com)\n\n```python\nx = 1\n```\n"
+    (let ((markdown-hide-urls nil)
+          (markdown-hide-markup nil)
+          (scanned nil))
+      (cl-letf (((symbol-function 'thing-at-point-looking-at)
+                 (lambda (&rest _args) (setq scanned t) nil))
+                ((symbol-function 'markdown-code-block-at-point-p)
+                 (lambda (&rest _args) (setq scanned t) nil)))
+        (goto-char (point-min))
+        (should-not (markdown-eldoc-function))
+        (should-not scanned)))
+    ;; With URL hiding enabled, link URL is reported
+    (let ((markdown-hide-urls t)
+          (markdown-hide-markup nil))
+      (goto-char (point-min))
+      (should (string-match-p "https://example\\.com" (markdown-eldoc-function))))
+    ;; With markup hiding enabled, fenced code block language is reported
+    (let ((markdown-hide-urls nil)
+          (markdown-hide-markup t))
+      (goto-char (point-min))
+      (search-forward "x = 1")
+      (should (string-match-p "python" (markdown-eldoc-function))))))
+
 (provide 'markdown-test)
 
 ;;; markdown-test.el ends here
