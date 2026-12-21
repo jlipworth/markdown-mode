@@ -8603,6 +8603,67 @@ independent `url-parse' requirement."
       (remove-hook 'markdown-test--flaky-mode-hook record-flaky)
       (when (get-buffer buf-name) (kill-buffer buf-name)))))
 
+(ert-deftest test-markdown-syntax/list-items-prev-line-boundary ()
+  "Test indented list items vs preformatted blocks after previous list items."
+  ;; Immediately following list item: treated as nested list item (depth 2)
+  (markdown-test-string "- item 1\n        - immediate nested\n"
+    (search-forward "immediate nested")
+    (let ((bounds (get-text-property (line-beginning-position) 'markdown-list-item)))
+      (should (= (length bounds) 2))
+      (should (= (caar bounds) (line-beginning-position)))))
+  ;; Separated by a blank line and indented past list level: pre block, not nested item
+  (markdown-test-string "- item 1\n\n        - pre block after blank\n"
+    (search-forward "pre block after blank")
+    (let ((bounds (get-text-property (line-beginning-position) 'markdown-list-item)))
+      (should (= (length bounds) 1))
+      (should (= (caar bounds) (point-min))))
+    (should (get-text-property (line-beginning-position) 'markdown-pre))))
+
+(ert-deftest test-markdown-font-lock/inline-generic-many-skipped-matches ()
+  "Test `markdown-match-inline-generic' handles many skipped matches iteratively."
+  (let* ((chunks (mapconcat (lambda (_) (propertize "*skip*" 'face 'bold))
+                            (number-sequence 1 200) " "))
+         (text (concat chunks " *hit*")))
+    (markdown-test-string ""
+      (let ((max-lisp-eval-depth 120))
+        (insert text)
+        (goto-char (point-min))
+        (should (markdown-match-inline-generic "\\(\\*[a-z]+\\*\\)" (point-max) t))
+        (should (equal (match-string-no-properties 1) "*hit*"))))))
+
+(ert-deftest test-markdown-font-lock/inline-generic-stale-code-block-bounds ()
+  "Test `markdown-match-inline-generic' terminates on stale code-block bounds."
+  (markdown-test-string "    *code* block\n\n*outside*\n"
+    (let ((orig-bounds (get-text-property (point-min) 'markdown-pre)))
+      (should orig-bounds)
+      (let ((inhibit-modification-hooks t))
+        (goto-char (point-min))
+        (insert (make-string 30 ?x) "\n\n"))
+      ;; Shifted preformatted block still holds stale bounds before its new position.
+      (goto-char (point-min))
+      (search-forward "*code*")
+      (let ((match-pos (match-beginning 0))
+            (stale-bounds (get-text-property (line-beginning-position) 'markdown-pre)))
+        (should (equal stale-bounds orig-bounds))
+        (should (< (nth 1 stale-bounds) match-pos))
+        ;; Starting at the shifted block must advance past it without looping.
+        (goto-char (line-beginning-position))
+        (should (markdown-match-inline-generic "\\(\\*[a-z]+\\*\\)" (point-max)))
+        (should (equal (match-string-no-properties 1) "*outside*"))
+        ;; Starting from point-min must also skip the stale block cleanly.
+        (goto-char (point-min))
+        (should (markdown-match-inline-generic "\\(\\*[a-z]+\\*\\)" (point-max)))
+        (should (equal (match-string-no-properties 1) "*outside*"))
+        ;; With no match after the stale block, return nil cleanly.
+        (goto-char (point-min))
+        (should-not (markdown-match-inline-generic "\\(\\*[a-z]+\\*\\)"
+                                                   (line-end-position 3))))))
+  ;; Valid code block with unmatched delimiter still jumps to block end, not match end.
+  (markdown-test-string "    code with *star\n\ntext *outside* here\n"
+    (goto-char (point-min))
+    (should (markdown-match-inline-generic "\\(\\*[^*]+\\*\\)" (point-max)))
+    (should (equal (match-string-no-properties 1) "*outside*"))))
+
 (provide 'markdown-test)
 
 ;;; markdown-test.el ends here
