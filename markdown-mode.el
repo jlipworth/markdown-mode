@@ -9412,14 +9412,38 @@ position."
         (with-current-buffer
             (get-buffer-create
              (format " *markdown-code-fontification:%s*" (symbol-name lang-mode)))
-          ;; Make sure that modification hooks are not inhibited in
-          ;; the org-src-fontification buffer in case we're called
-          ;; from `jit-lock-function' (Bug#25132).
-          (let ((inhibit-modification-hooks nil))
-            (delete-region (point-min) (point-max))
-            (insert string " ")) ;; so there's a final property change
-          (unless (eq major-mode lang-mode) (funcall lang-mode))
-          (font-lock-ensure)
+          (let ((inhibit-message t)
+                (message-log-max nil))
+            ;; Make sure that modification hooks are not inhibited in
+            ;; the org-src-fontification buffer in case we're called
+            ;; from `jit-lock-function' (Bug#25132).
+            (let ((inhibit-modification-hooks nil))
+              (delete-region (point-min) (point-max))
+              (insert string " ")) ;; so there's a final property change
+            (unless (eq major-mode lang-mode)
+              ;; Suppress `run-mode-hooks' (e.g. `prog-mode-hook',
+              ;; `<lang>-mode-hook', `after-change-major-mode-hook') in
+              ;; the hidden fontification buffer, while preserving core
+              ;; mode setup normally performed by `run-mode-hooks'.
+              (let ((init-done nil)
+                    (fontify-buf (current-buffer)))
+                (unwind-protect
+                    (progn
+                      (setq delayed-mode-hooks nil
+                            delayed-after-hook-functions nil)
+                      (delay-mode-hooks (funcall lang-mode))
+                      (setq delayed-mode-hooks nil)
+                      (when (and (bound-and-true-p syntax-propertize-function)
+                                 (not (local-variable-p 'parse-sexp-lookup-properties)))
+                        (setq-local parse-sexp-lookup-properties t))
+                      (dolist (fun (prog1 (nreverse delayed-after-hook-functions)
+                                     (setq delayed-after-hook-functions nil)))
+                        (funcall fun))
+                      (setq init-done t))
+                  (unless init-done
+                    (when (buffer-live-p fontify-buf)
+                      (kill-buffer fontify-buf))))))
+            (font-lock-ensure))
           (setq pos (point-min))
           (while (setq next (next-single-property-change pos 'face))
             (let ((val (get-text-property pos 'face)))
