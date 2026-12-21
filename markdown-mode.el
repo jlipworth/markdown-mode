@@ -1425,8 +1425,7 @@ this property is a list with elements of the form (begin . end)
 giving the bounds of the current and parent list items."
   (save-excursion
     (goto-char start)
-    (let ((prev-list-line -100)
-          bounds level pre-regexp footnote)
+    (let (prev-list-pos bounds level pre-regexp footnote)
       ;; Find a baseline point with zero list indentation
       (markdown-search-backward-baseline)
       ;; Search for all list items between baseline and END
@@ -1449,7 +1448,8 @@ giving the bounds of the current and parent list items."
          ;; Make sure this is not a line from a pre block
          ((and (looking-at-p pre-regexp)
                ;; too indented line is also treated as list if previous line is list
-               (>= (- (line-number-at-pos) prev-list-line) 2)))
+               (or (null prev-list-pos)
+                   (< prev-list-pos (line-beginning-position 0)))))
          ;; If not, then update levels and propertize list item when in range.
          (t
           (let* ((indent (current-indentation))
@@ -1460,7 +1460,7 @@ giving the bounds of the current and parent list items."
             (setq bounds (markdown--append-list-item-bounds
                           marker indent cur-bounds bounds))
             (when (and (<= start (point)) (<= (point) end))
-              (setq prev-list-line (line-number-at-pos first))
+              (setq prev-list-pos first)
               (put-text-property first last 'markdown-list-item bounds)))))
         (end-of-line)))))
 
@@ -1752,28 +1752,32 @@ of the block construct enclosing POS, if it exists. Used in
   (save-excursion
     (when pos (goto-char pos))
     (beginning-of-line)
-    (car
-     (cl-remove-if
-      #'null
-      (cl-mapcar
-       (lambda (fun-and-prop)
-         (cl-destructuring-bind (fun prop) fun-and-prop
-           (when prop
-             (save-match-data
-               (set-match-data (markdown-text-property-at-point prop))
-               (funcall fun prop)))))
-       `((markdown-get-fenced-block-from-start
-          ,(cl-find-if
-            #'markdown-text-property-at-point
-            (markdown-get-fenced-block-begin-properties)))
-         (markdown-get-fenced-block-from-middle
-          ,(cl-find-if
-            #'markdown-text-property-at-point
-            (markdown-get-fenced-block-middle-properties)))
-         (markdown-get-fenced-block-from-end
-          ,(cl-find-if
-            #'markdown-text-property-at-point
-            (markdown-get-fenced-block-end-properties)))))))))
+    (let ((pt (point)))
+      (or
+       (cl-dolist (entry markdown-fenced-block-pairs)
+         (let* ((prop (cl-cadar entry))
+                (val (get-text-property pt prop)))
+           (when val
+             (cl-return
+              (save-match-data
+                (set-match-data val)
+                (markdown-get-fenced-block-from-start prop))))))
+       (cl-dolist (entry markdown-fenced-block-pairs)
+         (let* ((prop (cl-third entry))
+                (val (get-text-property pt prop)))
+           (when val
+             (cl-return
+              (save-match-data
+                (set-match-data val)
+                (markdown-get-fenced-block-from-middle prop))))))
+       (cl-dolist (entry markdown-fenced-block-pairs)
+         (let* ((prop (cl-cadadr entry))
+                (val (get-text-property pt prop)))
+           (when val
+             (cl-return
+              (save-match-data
+                (set-match-data val)
+                (markdown-get-fenced-block-from-end prop))))))))))
 
 (defun markdown-propertize-end-match (reg end fence-spec middle-begin)
   "Get match for REG up to END, if exists, and propertize appropriately.
@@ -3076,23 +3080,42 @@ Return nil otherwise."
 (defun markdown-match-inline-generic (regex last &optional faceless)
   "Match inline REGEX from the point to LAST.
 When FACELESS is non-nil, do not return matches where faces have been applied."
-  (when (re-search-forward regex last t)
-    (let ((bounds (markdown-code-block-at-pos (match-beginning 1)))
-          (face (and faceless (text-property-not-all
-                               (match-beginning 0) (match-end 0) 'face nil))))
-      (cond
-       ;; Skip the block, stopping at LAST if no closing fence was found.
-       (bounds
-        (when (< (goto-char (min (or (cl-second bounds) last) last)) last)
-          (markdown-match-inline-generic regex last faceless)))
-       ;; When faces are found in the match range, skip over the match and
-       ;; recursively search again.
-       (face
-        (when (< (goto-char (match-end 0)) last)
-          (markdown-match-inline-generic regex last faceless)))
-       ;; Keep match data and return t when in bounds.
-       (t
-        (<= (match-end 0) last))))))
+  (let (done retval prev-pos)
+    (while (and (not done)
+                (progn
+                  (setq prev-pos (point))
+                  (re-search-forward regex last t)))
+      (let ((bounds (markdown-code-block-at-pos (match-beginning 1)))
+            (face (and faceless (text-property-not-all
+                                 (match-beginning 0) (match-end 0) 'face nil)))
+            (min-next (min (max (match-end 0) (1+ prev-pos))
+                           (point-max))))
+        (cond
+         ;; Skip the block, stopping at LAST if no closing fence was found.
+         ;; Guard against stale bounds that would move backward or fail to
+         ;; advance past the match.
+         (bounds
+          (let* ((block-end (cl-second bounds))
+                 (next-pos (cond
+                            ((null block-end) (min last (point-max)))
+                            ((and (integer-or-marker-p block-end)
+                                  (> block-end (max prev-pos (match-beginning 1))))
+                             (min block-end last (point-max)))
+                            (t min-next))))
+            (unless (and (> (goto-char next-pos) prev-pos)
+                         (< (point) last))
+              (setq done t))))
+         ;; When faces are found in the match range, skip over the match and
+         ;; search again.
+         (face
+          (unless (and (> (goto-char min-next) prev-pos)
+                       (< (point) last))
+            (setq done t)))
+         ;; Keep match data and return t when in bounds.
+         (t
+          (setq done t
+                retval (<= (match-end 0) last))))))
+    retval))
 
 (defun markdown-match-code (last)
   "Match inline code fragments from point to LAST."
