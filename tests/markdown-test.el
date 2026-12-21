@@ -39,7 +39,8 @@
   ;; eww-auto-rename-buffer is introduced at Emacs 29.1
   (defvar eww-auto-rename-buffer)
   ;; major-mode-remap-alist introduced at Emacs 29.1
-  (defvar major-mode-remap-alist))
+  (defvar major-mode-remap-alist)
+  (defvar c-noise-macro-names))
 
 (defvar electric-pair-pairs)
 
@@ -8557,6 +8558,237 @@ Detail: https://github.com/jrblevin/markdown-mode/issues/747"
                                  (markdown--edit-indirect-after-commit-function t)
                                  t t)))))))
       (delete-directory tmp-dir t))))
+
+(ert-deftest test-markdown-font-lock/code-block-natively-quiet-and-isolated ()
+  "Test native code-block fontification suppresses hooks and messages."
+  (let* ((buf-names '(" *markdown-code-fontification:python-mode*"
+                      " *markdown-code-fontification:sh-mode*"))
+         (hooks-run nil)
+         (record-prog (lambda () (push 'prog hooks-run)))
+         (record-python (lambda () (push 'python hooks-run)))
+         (record-sh (lambda () (push 'sh hooks-run)))
+         (record-after (lambda () (push 'after-change hooks-run))))
+    (dolist (name buf-names)
+      (when (get-buffer name) (kill-buffer name)))
+    (unwind-protect
+        (let ((markdown-fontify-code-blocks-natively nil))
+          (markdown-test-string "```python\ndef foo():\n    return 1\n```\n\n```bash\n#!/bin/bash\necho \"hi\"\n```\n"
+            (add-hook 'prog-mode-hook record-prog)
+            (add-hook 'python-mode-hook record-python)
+            (add-hook 'sh-mode-hook record-sh)
+            (add-hook 'after-change-major-mode-hook record-after)
+            (let ((markdown-fontify-code-blocks-natively t)
+                  (msg-before (with-current-buffer (messages-buffer)
+                                (buffer-string))))
+              (font-lock-flush)
+              (font-lock-ensure)
+              (should-not hooks-run)
+              (should (equal (with-current-buffer (messages-buffer)
+                               (buffer-string))
+                             msg-before))
+              ;; Verify actual syntax highlighting was applied
+              (goto-char (point-min))
+              (search-forward "def")
+              (markdown-test-range-has-face (match-beginning 0) (1- (match-end 0))
+                                            'font-lock-keyword-face)
+              (search-forward "\"hi\"")
+              (markdown-test-range-has-face (match-beginning 0) (1- (match-end 0))
+                                            'font-lock-string-face))))
+      (remove-hook 'prog-mode-hook record-prog)
+      (remove-hook 'python-mode-hook record-python)
+      (remove-hook 'sh-mode-hook record-sh)
+      (remove-hook 'after-change-major-mode-hook record-after)
+      (dolist (name buf-names)
+        (when (get-buffer name) (kill-buffer name))))))
+
+(ert-deftest test-markdown-font-lock/code-block-natively-preserves-after-hook ()
+  "Test native code-block fontification runs `:after-hook' (e.g. `c-mode')."
+  (require 'cc-mode)
+  (let* ((buf-name " *markdown-code-fontification:c-mode*")
+         (orig-noise (default-value 'c-noise-macro-names))
+         (hooks-run nil)
+         (record-prog (lambda () (push 'prog hooks-run)))
+         (record-c-common (lambda () (push 'c-common hooks-run)))
+         (record-c (lambda () (push 'c hooks-run))))
+    (when (get-buffer buf-name) (kill-buffer buf-name))
+    (unwind-protect
+        (progn
+          (setq-default c-noise-macro-names '("MY_EXPORT"))
+          (let ((markdown-fontify-code-blocks-natively nil))
+            (markdown-test-string "```C\nint MY_EXPORT foo(int x);\n```\n"
+              (add-hook 'prog-mode-hook record-prog)
+              (add-hook 'c-mode-common-hook record-c-common)
+              (add-hook 'c-mode-hook record-c)
+              (let ((markdown-fontify-code-blocks-natively t))
+                (font-lock-flush)
+                (font-lock-ensure)
+                (should-not hooks-run)
+                (goto-char (point-min))
+                (search-forward "foo")
+                (markdown-test-range-has-face (match-beginning 0) (1- (match-end 0))
+                                              'font-lock-function-name-face)
+                (goto-char (point-min))
+                (search-forward "MY_EXPORT")
+                (should-not (memq 'font-lock-variable-name-face
+                                  (let ((f (get-text-property (match-beginning 0) 'face)))
+                                    (if (listp f) f (list f)))))))))
+      (remove-hook 'prog-mode-hook record-prog)
+      (remove-hook 'c-mode-common-hook record-c-common)
+      (remove-hook 'c-mode-hook record-c)
+      (setq-default c-noise-macro-names orig-noise)
+      (when (get-buffer buf-name) (kill-buffer buf-name)))))
+
+(ert-deftest test-markdown-font-lock/code-block-natively-xml-and-jsx-isolation ()
+  "Test consecutive `xml' and `javascript' fences do not leak buffer state."
+  (require 'nxml-mode)
+  (require 'js)
+  (let ((buf-names '(" *markdown-code-fontification:xml-mode*"
+                     " *markdown-code-fontification:javascript-mode*")))
+    (dolist (name buf-names)
+      (when (get-buffer name) (kill-buffer name)))
+    (unwind-protect
+        (let ((markdown-fontify-code-blocks-natively t))
+          ;; Consecutive xml fences: longer prolog followed by shorter snippet
+          ;; must not signal `args-out-of-range' from stale `nxml-prolog-end'.
+          (markdown-test-string
+              "```xml\n<?xml version=\"1.0\"?>\n<foo/>\n```\n\n```xml\n<foo/>\n```\n"
+            (goto-char (point-min))
+            (search-forward "<foo/>")
+            (search-forward "<foo/>")
+            (should (get-text-property (+ (match-beginning 0) 1) 'face)))
+          ;; Consecutive javascript fences: plain JS followed by React JSX
+          ;; must detect JSX independently without stale `js-jsx-mode' state.
+          (markdown-test-string
+              (concat "```javascript\nconst a = 1;\n```\n\n"
+                      "```javascript\nimport React from 'react';\n"
+                      "const el = <div className=\"x\">hi</div>;\n```\n")
+            (goto-char (point-min))
+            (search-forward "className")
+            (markdown-test-range-has-face (match-beginning 0) (1- (match-end 0))
+                                          'font-lock-variable-name-face)))
+      (dolist (name buf-names)
+        (when (get-buffer name) (kill-buffer name))))))
+
+(ert-deftest test-markdown-font-lock/code-block-natively-shell-shebang-switch ()
+  "Test consecutive `shell-script' blocks re-detect shebang dialects."
+  (require 'sh-script)
+  (let ((buf-names '(" *markdown-code-fontification:shell-script-mode*"
+                     " *markdown-code-fontification:sh-mode*")))
+    (dolist (name buf-names)
+      (when (get-buffer name) (kill-buffer name)))
+    (unwind-protect
+        (let ((markdown-fontify-code-blocks-natively t))
+          (markdown-test-string
+              (concat "```shell-script\n"
+                      "#!/bin/bash\n"
+                      "echo \"hi\"\n"
+                      "```\n\n"
+                      "```shell-script\n"
+                      "#!/bin/csh\n"
+                      "foreach x (1 2)\n"
+                      "  echo $x\n"
+                      "end\n"
+                      "```\n")
+            (goto-char (point-min))
+            (search-forward "foreach")
+            (markdown-test-range-has-face (match-beginning 0) (1- (match-end 0))
+                                          'font-lock-keyword-face)))
+      (dolist (name buf-names)
+        (when (get-buffer name) (kill-buffer name))))))
+
+(ert-deftest test-markdown-font-lock/code-block-natively-redefined-alias ()
+  "Test redefining a mode alias invalidates the fontification buffer cache."
+  (require 'js)
+  (require 'python)
+  (let ((alias 'markdown-test--redefined-alias-mode)
+        (buf-name " *markdown-code-fontification:markdown-test--redefined-alias-mode*"))
+    (when (get-buffer buf-name) (kill-buffer buf-name))
+    (unwind-protect
+        (progn
+          (defalias alias 'js-mode)
+          (let ((markdown-fontify-code-blocks-natively t)
+                (markdown-code-lang-modes
+                 (cons (cons "alias-lang" alias) markdown-code-lang-modes)))
+            (markdown-test-string
+                "```alias-lang\ndef foo():\n    function bar() {}\n```\n"
+              (goto-char (point-min))
+              (search-forward "function")
+              (markdown-test-range-has-face (match-beginning 0) (1- (match-end 0))
+                                            'font-lock-keyword-face)
+              (goto-char (point-min))
+              (search-forward "def")
+              (should-not (memq 'font-lock-keyword-face
+                                (let ((f (get-text-property (match-beginning 0) 'face)))
+                                  (if (listp f) f (list f)))))
+              ;; Redefine alias to python-mode and verify cache invalidates
+              (defalias alias 'python-mode)
+              (font-lock-flush)
+              (font-lock-ensure)
+              (goto-char (point-min))
+              (search-forward "def")
+              (markdown-test-range-has-face (match-beginning 0) (1- (match-end 0))
+                                            'font-lock-keyword-face)
+              (goto-char (point-min))
+              (search-forward "function")
+              (should-not (memq 'font-lock-keyword-face
+                                (let ((f (get-text-property (match-beginning 0) 'face)))
+                                  (if (listp f) f (list f))))))))
+      (fmakunbound alias)
+      (when (get-buffer buf-name) (kill-buffer buf-name)))))
+
+(defvar markdown-test--flaky-should-fail nil)
+(defvar markdown-test--flaky-after-hook-count 0)
+(defconst markdown-test--flaky-keywords
+  '(("\\<flakykw\\>" . font-lock-keyword-face)))
+
+(define-derived-mode markdown-test--flaky-mode prog-mode "Flaky"
+  "Mock major mode that fails on demand after setting `major-mode'."
+  :after-hook (cl-incf markdown-test--flaky-after-hook-count)
+  (setq-local font-lock-defaults '(markdown-test--flaky-keywords))
+  (when markdown-test--flaky-should-fail
+    (error "Simulated flaky mode init failure")))
+
+(ert-deftest test-markdown-font-lock/code-block-natively-failed-init-retry ()
+  "Test failed mode initialization cleans up so retry runs `:after-hook'."
+  (let* ((buf-name " *markdown-code-fontification:markdown-test--flaky-mode*")
+         (hooks-run nil)
+         (record-prog (lambda () (push 'prog hooks-run)))
+         (record-flaky (lambda () (push 'flaky hooks-run))))
+    (when (get-buffer buf-name) (kill-buffer buf-name))
+    (unwind-protect
+        (let ((markdown-test--flaky-should-fail t)
+              (markdown-test--flaky-after-hook-count 0)
+              (markdown-fontify-code-blocks-natively nil)
+              (markdown-code-lang-modes
+               (cons '("flaky" . markdown-test--flaky-mode) markdown-code-lang-modes)))
+          (add-hook 'prog-mode-hook record-prog)
+          (add-hook 'markdown-test--flaky-mode-hook record-flaky)
+          (markdown-test-string "```flaky\nflakykw value\n```\n"
+            (goto-char (point-min))
+            (search-forward "flakykw")
+            (let ((beg (line-beginning-position))
+                  (end (line-end-position)))
+              ;; First call fails after setting `major-mode': buffer is killed
+              (should-error (markdown-fontify-code-block-natively "flaky" beg end))
+              (should-not (get-buffer buf-name))
+              (should (= markdown-test--flaky-after-hook-count 0))
+              (should-not hooks-run)
+              ;; Retry succeeds: `:after-hook' runs and delayed hooks are cleared
+              (setq markdown-test--flaky-should-fail nil)
+              (markdown-fontify-code-block-natively "flaky" beg end)
+              (should (= markdown-test--flaky-after-hook-count 1))
+              (should-not hooks-run)
+              (with-current-buffer buf-name
+                (should-not delayed-mode-hooks)
+                (should-not delayed-after-hook-functions))
+              (markdown-test-range-has-face beg (+ beg (length "flakykw") -1)
+                                            'font-lock-keyword-face)
+              ;; Subsequent call reuses cached mode without re-running `:after-hook'
+              (markdown-fontify-code-block-natively "flaky" beg end)
+              (should (= markdown-test--flaky-after-hook-count 1)))))
+      (remove-hook 'prog-mode-hook record-prog)
+      (remove-hook 'markdown-test--flaky-mode-hook record-flaky)
+      (when (get-buffer buf-name) (kill-buffer buf-name)))))
 
 (provide 'markdown-test)
 
