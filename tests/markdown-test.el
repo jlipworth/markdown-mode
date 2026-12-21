@@ -41,6 +41,8 @@
   ;; major-mode-remap-alist introduced at Emacs 29.1
   (defvar major-mode-remap-alist))
 
+(declare-function edit-indirect-commit "edit-indirect")
+
 (defvar electric-pair-pairs)
 
 (defconst markdown-test-dir
@@ -8181,6 +8183,193 @@ Detail: https://github.com/jrblevin/markdown-mode/issues/747"
   (should (string-match-p markdown-regex-list "  - [x] item"))
   (should (string-match-p markdown-regex-math-display "\\[x+y\\]"))
   (should (string-match-p "href=\"/" (markdown-stylesheet-link-string "./style.css"))))
+
+(ert-deftest test-markdown-loading/lazy-requires ()
+  "Test that optional/deferred libraries are not eagerly loaded on require.
+Each cold entry point runs in its own isolated Emacs subprocess so that
+loading `url-util' (which itself requires `url-parse') cannot mask an
+independent `url-parse' requirement."
+  (let* ((emacs (expand-file-name invocation-name invocation-directory))
+         (md-file (or (symbol-file 'markdown-mode 'defun)
+                      (locate-library "markdown-mode")))
+         (compiled-p (and md-file (string-suffix-p ".elc" md-file)))
+         (tmp-dir (make-temp-file "markdown-lazy-load-" t))
+         (stub-dir (expand-file-name "stub" tmp-dir))
+         (img-file (expand-file-name "img test.png" tmp-dir))
+         (run-cold
+          (lambda (extra-load-path body-form)
+            (with-temp-buffer
+              (let* ((expr
+                      (prin1-to-string
+                       `(progn
+                          (setq user-emacs-directory ,(file-name-as-directory tmp-dir)
+                                temporary-file-directory ,(file-name-as-directory tmp-dir)
+                                package-user-dir ,(expand-file-name "elpa" tmp-dir)
+                                native-comp-jit-compilation nil
+                                create-lockfiles nil)
+                          (when (fboundp 'startup-redirect-eln-cache)
+                            (startup-redirect-eln-cache ,(expand-file-name "eln-cache" tmp-dir)))
+                          ,@(when extra-load-path
+                              `((add-to-list 'load-path ,extra-load-path)))
+                          (require 'markdown-mode ,md-file)
+                          (let ((loaded-on-require
+                                 (list (cons 'color (featurep 'color))
+                                       (cons 'rx (featurep 'rx))
+                                       (cons 'url-parse (featurep 'url-parse))
+                                       (cons 'url-util (featurep 'url-util))
+                                       (cons 'edit-indirect (featurep 'edit-indirect)))))
+                            (prin1 (cons loaded-on-require ,body-form))))))
+                     (status (call-process emacs nil t nil "-Q" "--batch" "--eval" expr)))
+                (should (= status 0))
+                (goto-char (point-min))
+                (let* ((res (read (current-buffer)))
+                       (loaded (car res)))
+                  (should-not (cdr (assq 'color loaded)))
+                  (when compiled-p
+                    (should-not (cdr (assq 'rx loaded))))
+                  (should-not (cdr (assq 'url-parse loaded)))
+                  (should-not (cdr (assq 'url-util loaded)))
+                  (should-not (cdr (assq 'edit-indirect loaded)))
+                  (cdr res)))))))
+    (unwind-protect
+        (progn
+          (make-directory stub-dir t)
+          (with-temp-file img-file
+            (insert "PNG"))
+          (with-temp-file (expand-file-name "edit-indirect.el" stub-dir)
+            (insert
+             ";;; edit-indirect.el --- test stub -*- lexical-binding: t; -*-\n"
+             "(defvar edit-indirect-guess-mode-function nil)\n"
+             "(defvar edit-indirect-after-commit-functions nil)\n"
+             "(defvar edit-indirect--overlay nil)\n"
+             "(defun edit-indirect--commit () nil)\n"
+             "(defun edit-indirect-commit () nil)\n"
+             "(defun edit-indirect-region (beg end &optional _display)\n"
+             "  (let ((parent (current-buffer))\n"
+             "        (content (buffer-substring-no-properties beg end))\n"
+             "        (buf (generate-new-buffer \" *edit-indirect-stub*\")))\n"
+             "    (with-current-buffer buf\n"
+             "      (insert content)\n"
+             "      (funcall edit-indirect-guess-mode-function parent beg end))\n"
+             "    buf))\n"
+             "(provide 'edit-indirect)\n"))
+          ;; 1. Cold `markdown--browse-url' independently loads `url-parse' (not `url-util')
+          (should
+           (equal (funcall run-cold nil
+                           '(let ((opened nil))
+                              (cl-letf (((symbol-function 'browse-url)
+                                         (lambda (url &rest _) (setq opened url))))
+                                (markdown--browse-url "https://example.com/a?b=1"))
+                              (list opened (featurep 'url-parse) (featurep 'url-util))))
+                  '("https://example.com/a?b=1" t nil)))
+          ;; 2. Cold `markdown--unhex-url-string' loads `url-util'
+          (should
+           (equal (funcall run-cold nil
+                           '(list (markdown--unhex-url-string "foo%20bar")
+                                  (featurep 'url-util)))
+                  '("foo bar" t)))
+          ;; 3. Cold `markdown-display-inline-images' loads `url-parse' first, then `url-util'
+          (should
+           (equal (funcall run-cold nil
+                           `(let ((fetched nil)
+                                  (created nil)
+                                  remote-res local-res)
+                              (cl-letf (((symbol-function 'display-images-p) (lambda () t))
+                                        ((symbol-function 'markdown--get-remote-image)
+                                         (lambda (url) (setq fetched url) ,img-file))
+                                        ((symbol-function 'create-image)
+                                         (lambda (file &rest _)
+                                           (setq created (file-name-nondirectory file))
+                                           (list 'image :file file))))
+                                (with-temp-buffer
+                                  (setq default-directory ,(file-name-as-directory tmp-dir))
+                                  (insert "![remote](https://example.com/pic.png)\n")
+                                  (let ((markdown-display-remote-images t))
+                                    (markdown-display-inline-images)
+                                    (setq remote-res
+                                          (list fetched created
+                                                (length markdown-inline-image-overlays)
+                                                (featurep 'url-parse)
+                                                (featurep 'url-util)))))
+                                (with-temp-buffer
+                                  (setq default-directory ,(file-name-as-directory tmp-dir))
+                                  (insert "![local](img%20test.png?v=1)\n")
+                                  (markdown-display-inline-images)
+                                  (setq local-res
+                                        (list created
+                                              (length markdown-inline-image-overlays)
+                                              (featurep 'url-util)))))
+                              (list remote-res local-res)))
+                  '(("https://example.com/pic.png" "img test.png" 1 t nil)
+                    ("img test.png" 1 t))))
+          ;; 4. Cold `markdown--file-media-handler' loads `url-util'
+          (should
+           (equal (funcall run-cold nil
+                           `(with-temp-buffer
+                              (setq default-directory ,(file-name-as-directory tmp-dir))
+                              (cl-letf (((symbol-function 'read-string)
+                                         (lambda (&rest _) "alt")))
+                                (markdown--file-media-handler
+                                 "x-special/gnome-copied-files"
+                                 ,(concat "copy\nfile://"
+                                          (expand-file-name "img%20test.png" tmp-dir)
+                                          "\n")))
+                              (list (buffer-string) (featurep 'url-util))))
+                  '("![alt](<img test.png>)" t)))
+          ;; 5. Cold `markdown-edit-code-block' loads `edit-indirect' and activates advices
+          (should
+           (equal (funcall run-cold stub-dir
+                           '(with-temp-buffer
+                              (insert "```elisp\n(+ 1 2)\n```\n")
+                              (markdown-mode)
+                              (let ((before-edit (featurep 'edit-indirect))
+                                    (hook-before
+                                     (memq #'markdown--edit-indirect-after-commit-function
+                                           edit-indirect-after-commit-functions)))
+                                (goto-char (point-min))
+                                (forward-line 1)
+                                (markdown-edit-code-block)
+                                (let ((after-edit (featurep 'edit-indirect))
+                                      (hook-after
+                                       (memq #'markdown--edit-indirect-after-commit-function
+                                             edit-indirect-after-commit-functions))
+                                      (commit-advised
+                                       (advice-member-p
+                                        #'markdown--edit-indirect-move-to-committed-position
+                                        'edit-indirect-commit))
+                                      (inner-advised
+                                       (advice-member-p
+                                        #'markdown--edit-indirect-save-committed-position
+                                        'edit-indirect--commit)))
+                                  (list before-edit after-edit
+                                        (not (null hook-before))
+                                        (not (null hook-after))
+                                        (not (null commit-advised))
+                                        (not (null inner-advised)))))))
+                  '(nil t t t t t))))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest test-markdown-edit-code-block/edit-indirect-commit ()
+  "Test editing and committing a fenced code block with `edit-indirect'."
+  (skip-unless (locate-library "edit-indirect"))
+  (save-window-excursion
+    (markdown-test-string "  ```elisp\n  (+ 1 2)\n  ```\n"
+      (forward-line 1)
+      (forward-char 4)
+      (markdown-edit-code-block)
+      (let ((indirect-buf (window-buffer (selected-window))))
+        (unwind-protect
+            (with-current-buffer indirect-buf
+              (should (derived-mode-p 'emacs-lisp-mode))
+              (should (equal (buffer-string) "(+ 1 2)\n"))
+              (goto-char (point-min))
+              (search-forward "2")
+              (replace-match "3")
+              (edit-indirect-commit))
+          (when (buffer-live-p indirect-buf)
+            (kill-buffer indirect-buf))))
+      (should (equal (buffer-string) "  ```elisp\n  (+ 1 3)\n  ```\n"))
+      (should (= (line-number-at-pos) 2)))))
 
 (provide 'markdown-test)
 
