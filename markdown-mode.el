@@ -10539,9 +10539,9 @@ rows and columns and the column alignment."
 * Report language name when point is a code block with hidden markup."
   (cond
    ;; Hidden URL or reference for inline link
-   ((and (or (thing-at-point-looking-at markdown-regex-link-inline)
-             (thing-at-point-looking-at markdown-regex-link-reference))
-         (or markdown-hide-urls markdown-hide-markup))
+   ((and (or markdown-hide-urls markdown-hide-markup)
+         (or (thing-at-point-looking-at markdown-regex-link-inline)
+             (thing-at-point-looking-at markdown-regex-link-reference)))
     (let* ((imagep (string-equal (match-string 1) "!"))
            (referencep (string-equal (match-string 5) "["))
            (link (match-string-no-properties 6))
@@ -10559,9 +10559,9 @@ rows and columns and the column alignment."
                    (propertize "]" 'face 'markdown-markup-face))
                 (propertize link 'face 'markdown-url-face)))))
    ;; Hidden URL for wiki links
-   ((and (and markdown-enable-wiki-links
-              (thing-at-point-looking-at markdown-regex-wiki-link))
-         (or markdown-hide-urls markdown-hide-markup))
+   ((and (or markdown-hide-urls markdown-hide-markup)
+         markdown-enable-wiki-links
+         (thing-at-point-looking-at markdown-regex-wiki-link))
     (let* ((aliasp (string-equal (match-string-no-properties 4) "|"))
            (part1 (match-string-no-properties 3))
            (part2 (match-string-no-properties 5))
@@ -10572,9 +10572,9 @@ rows and columns and the column alignment."
       (format "Hidden URL (%s to edit): %s"
               edit-str (propertize link 'face 'markdown-reference-face))))
    ;; Hidden language name for fenced code blocks
-   ((and (markdown-code-block-at-point-p)
-         (not (get-text-property (point) 'markdown-pre))
-         markdown-hide-markup)
+   ((and markdown-hide-markup
+         (markdown-code-block-at-point-p)
+         (not (get-text-property (point) 'markdown-pre)))
     (let ((lang (save-excursion (markdown-code-block-lang))))
       (unless lang (setq lang "[unspecified]"))
       (format "Hidden code block language: %s (%s to toggle markup)"
